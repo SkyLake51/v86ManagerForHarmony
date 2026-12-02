@@ -1,0 +1,114 @@
+# ===== HarmonyOS / DevEco build outputs =====
+/.hvigor/
+/.hvigor-cache/
+/build/
+**/build/
+**/outputs/
+/.preview/
+/.cxx/
+/oh_modules/
+/node_modules/
+*.hap
+*.hsp
+*.har
+*.app
+*.abc
+*.so
+
+# ===== Signing / credentials: NEVER commit =====
+/.sign/
+**/sign-config.json5
+**/*.p12
+**/*.p7b
+**/*.cer
+**/*.csr
+**/*.jks
+**/*.keystore
+**/*.pem
+**/*.key
+**/agconnect-services.json
+**/signingConfigs.local.json5
+
+# ===== IDE / local machine configuration =====
+/.idea/
+/.vscode/
+/.deveco/
+*.iml
+*.ipr
+*.iws
+/local.properties
+**/local.properties
+*.local
+.env
+.env.*
+*.private
+
+# ===== Logs / crash / temporary files =====
+*.log
+*.dump
+*.trace
+*.tmp
+*.temp
+*.bak
+*.backup
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== Local test images / virtual disk artifacts =====
+# These are user-provided test assets, not source code.
+*.img
+*.iso
+*.vdi
+*.vmdk
+*.qcow2
+*.vhd
+*.vhdx
+/test-images/
+/testdata/
+/sample-images/
+
+# ===== Archives / installers =====
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# ===== Legal / privacy documents kept outside the public repo =====
+# They contain developer contact details and are not part of source code.
+/docs/PRIVACY-POLICY.md
+/docs/privacy-policy.html
+/docs/CHILDREN-PRIVACY.md
+/docs/children-privacy.html
+/docs/USER-AGREEMENT.html
+/docs/privacy-*.html
+/docs/*PRIVACY*
+/docs/*privacy*
+/docs/*AGREEMENT*
+/docs/*agreement*
+
+# ===== OS / build tool metadata =====
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# ===== Release / internal test documentation =====
+/docs/CLOUD-TEST.md
+**/RELEASE-*.md
+
+
+# ===== Internal project documentation is kept outside the public source tree =====
+# README.md is intentionally part of the public project.
+/docs/
+/screenshots/
+

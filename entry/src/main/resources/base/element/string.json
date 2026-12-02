@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "V86 管理器"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "V86 管理器主界面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "V86 管理器"
+    }
+  ]
+}

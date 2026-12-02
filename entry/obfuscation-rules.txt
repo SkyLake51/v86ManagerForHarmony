@@ -1,0 +1,2 @@
+# V1 关闭混淆：RDB/JSON 字段名、资源路径与页面路由需要保持稳定。
+# 如需开启，请只启用 -enable-toplevel-obfuscation，并为 JSON 字段添加 -keep-property-name。

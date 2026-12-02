@@ -1,0 +1,1057 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>v86 runtime</title>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #081426;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* 4:3 画面比例放在外层 #screen_viewport：viewport 负责在深色底上留边，
+       内部 #screen_container 直接铺满它。DOM 结构固定为
+       screen_viewport > screen_container > (div, canvas)，v86 依赖第一个 div
+       作为文本层、canvas 作为图形层，不能在这两者外面再包 wrapper。 */
+    #screen_viewport {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #081426;
+    }
+
+    @supports (width: min(100vw, 1vh)) {
+      #screen_viewport {
+        /* 同时受宽/高约束的 4:3 盒子：取可用宽高中较小者，任何窗口比例下都不变形。 */
+        width: min(100vw, 133.3333vh);
+        height: min(100vh, 75vw);
+      }
+    }
+
+    #screen_container {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #000;
+      color: #8fa7bc;
+      font: 12px/1.5 Consolas, monospace;
+    }
+
+    #screen_container > div {
+      white-space: pre;
+      font: 14px/14px Consolas, monospace;
+      width: max-content;
+      flex: none;
+      transform-origin: center center;
+    }
+
+    #screen_container canvas {
+      width: 100% !important;
+      height: 100% !important;
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+      background: #000;
+    }
+
+    #status {
+      position: fixed;
+      left: 8px;
+      bottom: 6px;
+      color: #7f8a96;
+      font: 10px Consolas, monospace;
+      pointer-events: none;
+      user-select: none;
+      z-index: 2;
+    }
+
+    #error {
+      position: fixed;
+      inset: 12px;
+      display: none;
+      overflow: auto;
+      padding: 12px;
+      color: #ffb4b4;
+      background: rgba(8, 20, 38, .92);
+      font: 12px/1.5 Consolas, monospace;
+      white-space: pre-wrap;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div id="screen_viewport">
+    <div id="screen_container">
+      <div></div>
+      <canvas></canvas>
+    </div>
+  </div>
+  <div id="status">v86 启动中</div>
+  <pre id="error"></pre>
+
+  <script type="module">
+    // 纯 ES module：不使用 eval、不使用内联事件属性、不加载任何外部 CDN。
+    const statusEl = document.getElementById("status");
+    const errorEl = document.getElementById("error");
+
+    // ---- 全局状态 -------------------------------------------------------
+    let emulator = null;
+    let apiBase = "";
+    let apiToken = "";
+    let sessionId = "";
+    let runtimeReady = false;
+    let memoryMapRecoveryAttempted = false;
+    let serialFlushPending = false;
+    let commandFatalReported = false;
+    let errorShownByRecovery = false;
+    let handlingCommand = false;
+    let serialChunk = "";
+    let frameCount = 0;
+    let diskWriteQueue = Promise.resolve();
+    let pendingDiskBatch = null;
+    let diskBatchTimer = null;
+    let lastDiskWriteAt = 0;
+    let serialTimer = null;
+    let metricsTimer = null;
+    let commandTimer = null;
+    let autoSaveTimer = null;
+    let autoSaveKickoff = null;
+    let autoSavePending = false;
+    let autoSaveEnabled = false;
+    let frameRequest = null;
+    let timersRunning = false;
+
+    function setStatus(text) {
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
+
+    function showError(value, statusText) {
+      setStatus(statusText || "错误");
+      const text = String((value && (value.stack || value.message)) || value);
+      console.error("[v86 host]", value);
+      if (errorEl) {
+        errorEl.style.display = "block";
+        errorEl.textContent = text;
+      }
+    }
+
+    function hideError() {
+      if (errorEl) {
+        errorEl.style.display = "none";
+        errorEl.textContent = "";
+      }
+    }
+
+    // ---- 未捕获错误与 memory_map_read8 恢复 ------------------------------
+    window.addEventListener("error", (event) => {
+      handleUncaughtError(event.error || event.message);
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      handleUncaughtError(event.reason);
+    });
+
+    function handleUncaughtError(value) {
+      const message = String((value && value.message) || value || "");
+      if (!memoryMapRecoveryAttempted && message.indexOf("memory_map_read8") !== -1) {
+        memoryMapRecoveryAttempted = true;
+        recoverFromMemoryMapError(value);
+        return;
+      }
+      showError(value);
+    }
+
+    function recoverFromMemoryMapError(value) {
+      try {
+        const url = new URL(location.href);
+        if (url.searchParams.get("restore") === "1") {
+          // 快照状态与当前内存映射不兼容：去掉 restore 参数冷启动，避免卡在 TypeError。
+          url.searchParams.delete("restore");
+          errorShownByRecovery = true;
+          showError(value, "快照内存状态不兼容，正在冷启动…");
+          location.replace(url.toString());
+          return;
+        }
+        // 普通启动时内存映射异常：重启一次 emulator。
+        errorShownByRecovery = true;
+        showError(value, "v86 内存映射异常，正在重启…");
+        if (emulator && typeof emulator.restart === "function") {
+          setTimeout(() => {
+            try {
+              emulator.restart();
+            } catch (restartError) {
+              showError(restartError);
+            }
+          }, 300);
+        }
+      } catch (error) {
+        showError(error);
+      }
+    }
+
+    // 阻止 Ctrl + 滚轮缩放整个 WebView 页面（普通滚轮仍交给 guest/页面）。
+    window.addEventListener("wheel", (event) => {
+      if (event.ctrlKey) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, { passive: false, capture: true });
+
+    // ---- 会话 HTTP 辅助 -------------------------------------------------
+    // 所有 API 请求都带查询参数 token；统一前缀 /api/sessions/{sessionId}。
+    function apiUrl(path) {
+      const separator = path.indexOf("?") === -1 ? "?" : "&";
+      return apiBase + path + separator + "token=" + encodeURIComponent(apiToken);
+    }
+
+    async function apiFetch(path, options, quiet) {
+      try {
+        return await fetch(apiUrl(path), options || {});
+      } catch (error) {
+        // 命令轮询等高频请求用 quiet 模式，避免后端不可用时刷屏。
+        if (!quiet) {
+          console.error(`[v86 host] fetch ${path} failed`, error);
+        }
+        return null;
+      }
+    }
+
+    async function reportState(state) {
+      try {
+        const response = await apiFetch("/status", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ state }),
+        });
+        if (!response) {
+          return;
+        }
+        if (!response.ok) {
+          if (response.status === 403) {
+            throw new Error("状态上报被拒绝（HTTP 403）：token 无效或会话已结束。");
+          }
+          console.warn(`[v86 host] status update HTTP ${response.status}`);
+        }
+      } catch (error) {
+        console.warn("[v86 host] session state update failed", error);
+      }
+    }
+
+    async function probeSession() {
+      const response = await apiFetch("/status", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "Stopped" }),
+      });
+      if (!response) {
+        console.warn("[v86 host] 会话探测无响应，继续以离线方式启动。");
+        return;
+      }
+      if (response.status === 403) {
+        throw new Error("会话校验失败（HTTP 403）：token 缺失或无效，无法访问会话 API。");
+      }
+      if (!response.ok) {
+        console.warn(`[v86 host] 会话探测 HTTP ${response.status}`);
+      }
+    }
+
+    async function uploadV86State(state, resume) {
+      const response = await apiFetch(resume ? "/state?resume=1" : "/state", {
+        method: "POST",
+        body: state,
+      });
+      if (!response) {
+        throw new Error("机器状态保存失败：无法连接本地会话服务。");
+      }
+      if (!response.ok) {
+        throw new Error(`机器状态保存失败 HTTP ${response.status}。`);
+      }
+    }
+
+    // 运行中周期保存：不停止 emulator，供进程被回收后恢复最近状态。
+    async function autoSaveV86State() {
+      if (!emulator || !emulator.is_running() || autoSavePending || !autoSaveEnabled) {
+        return;
+      }
+      // 安装/复制文件期间磁盘写非常密集，此时保存 state 会把主线程卡住；
+      // 最近 15 秒有磁盘写入就跳过本轮，等空闲后再保存。
+      if (Date.now() - lastDiskWriteAt < 15000) {
+        return;
+      }
+      autoSavePending = true;
+      try {
+        flushPendingDiskBatch();
+        const state = await emulator.save_state();
+        await uploadV86State(state, true);
+      } catch (error) {
+        console.warn("[v86 host] auto state save failed", error);
+      } finally {
+        autoSavePending = false;
+      }
+    }
+
+    // ---- 串口输出批量上报（300ms） --------------------------------------
+    function flushSerial(force) {
+      if (!serialChunk) {
+        return;
+      }
+      if (serialFlushPending && !force) {
+        return;
+      }
+      const text = serialChunk;
+      serialChunk = "";
+      serialFlushPending = true;
+      apiFetch("/serial", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text }),
+        keepalive: !!force,
+      }).then((response) => {
+        if (response && response.ok) {
+          return;
+        }
+        // 未确认的文本按原顺序放回缓冲，下一批重发；限制缓冲避免服务不可用时无限增长。
+        const pending = text + serialChunk;
+        serialChunk = pending.length > 65536 ? "" : pending;
+        if (response) {
+          console.warn(`[v86 host] serial flush HTTP ${response.status}`);
+        }
+      }).catch((error) => {
+        console.warn("[v86 host] serial flush failed", error);
+      }).finally(() => {
+        serialFlushPending = false;
+      });
+    }
+
+    // ---- 宿主渲染帧率（1s 上报） ----------------------------------------
+    function countFrame() {
+      frameCount += 1;
+      frameRequest = requestAnimationFrame(countFrame);
+    }
+
+    function reportHostMetrics() {
+      const fps = frameCount;
+      frameCount = 0;
+      apiFetch("/host-metrics", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fps }),
+      }).then((response) => {
+        if (response && !response.ok) {
+          console.warn(`[v86 host] host metrics HTTP ${response.status}`);
+        }
+      }).catch((error) => {
+        console.warn("[v86 host] host metrics failed", error);
+      });
+    }
+
+    // ---- 命令轮询（600ms） ----------------------------------------------
+    async function pollCommand() {
+      if (!runtimeReady || !emulator) {
+        return;
+      }
+      try {
+        const response = await apiFetch("/command", undefined, true);
+        if (!response) {
+          return;
+        }
+        if (response.status === 403) {
+          if (!commandFatalReported) {
+            commandFatalReported = true;
+            showError(new Error("命令轮询被拒绝（HTTP 403）：token 无效或会话已结束。"));
+          }
+          return;
+        }
+        if (!response.ok) {
+          // 静默重试：后端可能还在启动阶段。
+          return;
+        }
+        const payload = await response.json();
+        const command = payload && payload.command;
+        if (command === "start" || command === "stop" || command === "restart") {
+          await handleRuntimeCommand(command);
+        }
+      } catch (error) {
+        // 轮询失败静默重试，不打断画面。
+        console.debug("[v86 host] command poll failed", error);
+      }
+    }
+
+    async function handleRuntimeCommand(command) {
+      if (handlingCommand) {
+        return;
+      }
+      handlingCommand = true;
+      try {
+        if (command === "start") {
+          startV86();
+        } else if (command === "stop") {
+          await powerOffV86();
+        } else if (command === "restart") {
+          restartV86();
+        }
+      } catch (error) {
+        showError(error);
+      } finally {
+        handlingCommand = false;
+      }
+    }
+
+    // ---- 定时器生命周期（隐藏/卸载时清理） --------------------------------
+    function startTimers() {
+      if (timersRunning || !emulator) {
+        return;
+      }
+      timersRunning = true;
+      serialTimer = setInterval(() => flushSerial(false), 300);
+      metricsTimer = setInterval(reportHostMetrics, 3000);
+      commandTimer = setInterval(() => {
+        pollCommand();
+      }, 1000);
+      autoSaveTimer = setInterval(() => {
+        autoSaveV86State();
+      }, 60000);
+      if (autoSaveKickoff === null) {
+        autoSaveKickoff = setTimeout(() => {
+          autoSaveKickoff = null;
+          autoSaveV86State();
+        }, 15000);
+      }
+      if (frameRequest === null) {
+        frameRequest = requestAnimationFrame(countFrame);
+      }
+    }
+
+    function stopTimers() {
+      timersRunning = false;
+      if (serialTimer !== null) {
+        clearInterval(serialTimer);
+        serialTimer = null;
+      }
+      if (metricsTimer !== null) {
+        clearInterval(metricsTimer);
+        metricsTimer = null;
+      }
+      if (commandTimer !== null) {
+        clearInterval(commandTimer);
+        commandTimer = null;
+      }
+      if (autoSaveTimer !== null) {
+        clearInterval(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      if (autoSaveKickoff !== null) {
+        clearTimeout(autoSaveKickoff);
+        autoSaveKickoff = null;
+      }
+    }
+
+    function teardownTimers() {
+      stopTimers();
+      if (frameRequest !== null) {
+        cancelAnimationFrame(frameRequest);
+        frameRequest = null;
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        stopTimers();
+        flushSerial(true);
+      } else {
+        startTimers();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      flushSerial(true);
+      flushPendingDiskBatch();
+      teardownTimers();
+    });
+    window.addEventListener("beforeunload", () => {
+      flushSerial(true);
+      flushPendingDiskBatch();
+      teardownTimers();
+    });
+
+    // ---- 磁盘写回 hook --------------------------------------------------
+    function flushPendingDiskBatch() {
+      if (diskBatchTimer !== null) {
+        clearTimeout(diskBatchTimer);
+        diskBatchTimer = null;
+      }
+      const batch = pendingDiskBatch;
+      pendingDiskBatch = null;
+      if (!batch) {
+        return;
+      }
+      const url = batch.endpoint + (batch.endpoint.indexOf("?") >= 0 ? "&" : "?") +
+        "offset=" + batch.offset.toString();
+      const body = batch.bytes.slice().buffer;
+      diskWriteQueue = diskWriteQueue
+        .then(async () => {
+          const response = await fetch(url, { method: "POST", body: body });
+          if (!response.ok) {
+            throw new Error(`磁盘写回 HTTP ${response.status}`);
+          }
+        })
+        .catch((error) => {
+          // 写回失败只记录日志，不中断 guest，也不打断后续队列。
+          console.error("[v86 host] disk writeback failed", error);
+        });
+    }
+
+    function enqueueDiskWrite(url, payload) {
+      lastDiskWriteAt = Date.now();
+      const query = url.indexOf("?");
+      const endpoint = query >= 0 ? url.substring(0, query) : url;
+      let offset = -1;
+      try {
+        offset = parseInt(new URL(url).searchParams.get("offset") || "-1", 10);
+      } catch (error) {
+        offset = -1;
+      }
+      if (offset < 0) {
+        // 解析失败时退回逐条写回，保持数据正确。
+        diskWriteQueue = diskWriteQueue
+          .then(async () => {
+            const response = await fetch(url, { method: "POST", body: payload });
+            if (!response.ok) {
+              throw new Error(`磁盘写回 HTTP ${response.status}`);
+            }
+          })
+          .catch((error) => {
+            console.error("[v86 host] disk writeback failed", error);
+          });
+        return;
+      }
+      const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+      const canMerge = pendingDiskBatch !== null &&
+        pendingDiskBatch.endpoint === endpoint &&
+        pendingDiskBatch.offset + pendingDiskBatch.bytes.length === offset &&
+        pendingDiskBatch.bytes.length + bytes.length <= 256 * 1024;
+      if (!canMerge) {
+        flushPendingDiskBatch();
+        pendingDiskBatch = { endpoint: endpoint, offset: offset, bytes: bytes.slice() };
+      } else {
+        const merged = new Uint8Array(pendingDiskBatch.bytes.length + bytes.length);
+        merged.set(pendingDiskBatch.bytes, 0);
+        merged.set(bytes, pendingDiskBatch.bytes.length);
+        pendingDiskBatch.bytes = merged;
+      }
+      if (diskBatchTimer === null) {
+        diskBatchTimer = setTimeout(() => {
+          diskBatchTimer = null;
+          flushPendingDiskBatch();
+        }, 8);
+      }
+    }
+
+    function installDiskHook(buffer, endpointPath, label) {
+      if (!buffer || typeof buffer.set !== "function") {
+        console.warn(`[v86 host] ${label} 缓冲区不可用，跳过写回 hook`);
+        return false;
+      }
+      if (buffer.__v86WriteHooked) {
+        return true;
+      }
+      buffer.__v86WriteHooked = true;
+
+      const originalSet = buffer.set.bind(buffer);
+      buffer.set = function (start, data, callback) {
+        // 必须先调用原 set，保证 guest 写入语义不变。
+        const result = originalSet(start, data, callback);
+        try {
+          if (data) {
+            // guest 缓冲区可能立刻被复用，入队前复制一份。
+            const payload = typeof data.slice === "function"
+              ? data.slice()
+              : new Uint8Array(data).slice();
+            enqueueDiskWrite(apiUrl(`${endpointPath}?offset=${start}`), payload);
+          }
+        } catch (error) {
+          console.error("[v86 host] disk write enqueue failed", error);
+        }
+        return result;
+      };
+      console.log(`[v86 host] ${label} 写回 hook 已安装`);
+      return true;
+    }
+
+    function getDeviceBuffer(path) {
+      if (!emulator) {
+        return null;
+      }
+      try {
+        let node = emulator;
+        for (const key of path.split(".")) {
+          if (node === null || node === undefined) {
+            return null;
+          }
+          node = node[key];
+        }
+        return node && typeof node.set === "function" ? node : null;
+      } catch (error) {
+        console.warn(`[v86 host] 读取设备路径失败：${path}`, error);
+        return null;
+      }
+    }
+
+    // ---- 画面辅助 -------------------------------------------------------
+    function clearV86Screen() {
+      const container = document.getElementById("screen_container");
+      if (!container) {
+        return;
+      }
+      const canvas = container.querySelector("canvas");
+      if (canvas) {
+        const context = canvas.getContext("2d");
+        if (context) {
+          context.fillStyle = "#000000";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+      const textLayer = container.querySelector("div");
+      if (textLayer) {
+        textLayer.style.visibility = "hidden";
+      }
+    }
+
+    function showV86Screen() {
+      const container = document.getElementById("screen_container");
+      if (!container) {
+        return;
+      }
+      const textLayer = container.querySelector("div");
+      if (textLayer) {
+        textLayer.style.visibility = "visible";
+      }
+      fitTextScreen();
+    }
+
+    /**
+     * 文本模式是 DOM 文本层（80×25 行，14 px 行高），不会像 canvas 那样自动缩放。
+     * 在窄/矮的宿主里直接 overflow:hidden 会裁掉底部行，这里按容器等比 scale。
+     */
+    function fitTextScreen() {
+      const container = document.getElementById("screen_container");
+      if (!container) {
+        return;
+      }
+      const textLayer = container.querySelector("div");
+      if (!textLayer || textLayer.style.display === "none") {
+        return;
+      }
+      textLayer.style.transform = "none";
+      // flex 子项会被拉伸；固定为内容宽度，transform 才会缩放真正的文本盒。
+      textLayer.style.width = "max-content";
+      textLayer.style.height = "auto";
+      const containerWidth = container.clientWidth;
+      const containerHeight = container.clientHeight;
+      const textWidth = textLayer.getBoundingClientRect().width;
+      const textHeight = textLayer.getBoundingClientRect().height;
+      if (!containerWidth || !containerHeight || !textWidth || !textHeight) {
+        return;
+      }
+      const scale = Math.min(
+        1.35,
+        Math.min(containerWidth / textWidth, containerHeight / textHeight),
+      );
+      if (Number.isFinite(scale) && scale > 0.2) {
+        textLayer.style.transform = `scale(${scale})`;
+      }
+    }
+
+    window.addEventListener("resize", fitTextScreen);
+    window.addEventListener("orientationchange", fitTextScreen);
+
+    // 容器尺寸变化时重新 fit；图形模式由 CSS 100% + object-fit 负责，
+    // 文本模式继续使用上面的等比缩放。
+    if (typeof ResizeObserver !== "undefined") {
+      const fitContainer = document.getElementById("screen_container");
+      if (fitContainer) {
+        new ResizeObserver(() => {
+          requestAnimationFrame(fitTextScreen);
+        }).observe(fitContainer);
+      }
+    }
+
+    function runEmulator() {
+      if (!emulator) {
+        return;
+      }
+      try {
+        const result = emulator.run();
+        if (result && typeof result.catch === "function") {
+          result.catch(showError);
+        }
+      } catch (error) {
+        showError(error);
+      }
+    }
+
+    // ---- 控制函数（挂到 window，供 ArkTS 通过 runJavaScript 调用） --------
+    function startV86() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      if (!emulator.is_running()) {
+        showV86Screen();
+        setStatus("v86 启动中");
+        reportState("Starting");
+        runEmulator();
+      }
+    }
+
+    async function stopV86() {
+      if (!emulator) {
+        return;
+      }
+      if (emulator.is_running()) {
+        reportState("Stopping");
+        await emulator.stop();
+      }
+    }
+
+    async function stopV86AndSaveState() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      if (emulator.is_running()) {
+        reportState("Stopping");
+        await emulator.stop();
+      }
+      await flushV86Writes();
+      const state = await emulator.save_state();
+      await uploadV86State(state);
+      return state.byteLength;
+    }
+
+    async function powerOffV86() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      if (emulator.is_running()) {
+        reportState("Stopping");
+        await emulator.stop();
+      }
+      await flushV86Writes();
+      const state = await emulator.save_state();
+      await uploadV86State(state);
+      // 冷启动：重置 CPU/设备并清除画面，下次启动从 BIOS 开始，不继承画面/内存显示。
+      emulator.restart();
+      clearV86Screen();
+      setStatus("已停止");
+      reportState("Stopped");
+      return state.byteLength;
+    }
+
+    function restartV86() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      if (emulator.is_running()) {
+        emulator.restart();
+      } else {
+        setStatus("v86 启动中");
+        reportState("Starting");
+        runEmulator();
+      }
+    }
+
+    function flushV86Writes() {
+      flushPendingDiskBatch();
+      return diskWriteQueue;
+    }
+
+    async function saveV86State() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      await emulator.stop();
+      const state = await emulator.save_state();
+      await uploadV86State(state);
+      runEmulator();
+      return state.byteLength;
+    }
+
+    async function restoreV86State() {
+      if (!emulator) {
+        throw new Error("v86 尚未初始化");
+      }
+      const response = await apiFetch("/state");
+      if (!response) {
+        throw new Error("机器状态恢复失败：无法连接本地会话服务。");
+      }
+      if (response.status === 404) {
+        throw new Error("没有可恢复的机器状态（HTTP 404）。");
+      }
+      if (!response.ok) {
+        throw new Error(`机器状态恢复失败 HTTP ${response.status}。`);
+      }
+      const state = await response.arrayBuffer();
+      if (!state || state.byteLength === 0) {
+        throw new Error("机器状态为空，无法恢复。");
+      }
+      await emulator.stop();
+      await emulator.restore_state(state);
+      runEmulator();
+      return state.byteLength;
+    }
+
+    window.startV86 = startV86;
+    window.stopV86 = stopV86;
+    window.stopV86AndSaveState = stopV86AndSaveState;
+    window.powerOffV86 = powerOffV86;
+    window.restartV86 = restartV86;
+    window.flushV86Writes = flushV86Writes;
+    window.saveV86State = saveV86State;
+    window.restoreV86State = restoreV86State;
+    window.clearV86Screen = clearV86Screen;
+    window.showV86Screen = showV86Screen;
+    window.fitV86TextScreen = fitTextScreen;
+
+    // ---- 软键盘 / 屏幕键栏桥 -------------------------------------------------
+    // ArkTS 侧隐藏 TextInput 负责系统 IME；键栏与文本都通过下面三个函数进入 v86。
+    const KEY_SCANCODES = {
+      esc: [0x01, 0x81],
+      tab: [0x0F, 0x8F],
+      enter: [0x1C, 0x9C],
+      backspace: [0x0E, 0x8E],
+      up: [0xE0, 0x48, 0xE0, 0xC8],
+      down: [0xE0, 0x50, 0xE0, 0xD0],
+      left: [0xE0, 0x4B, 0xE0, 0xCB],
+      right: [0xE0, 0x4D, 0xE0, 0xCD],
+      del: [0xE0, 0x53, 0xE0, 0xD3],
+      f1: [0x3B, 0xBB],
+      f2: [0x3C, 0xBC],
+      f3: [0x3D, 0xBD],
+      f4: [0x3E, 0xBE],
+      f5: [0x3F, 0xBF],
+      f6: [0x40, 0xC0],
+      f7: [0x41, 0xC1],
+      f8: [0x42, 0xC2],
+      f9: [0x43, 0xC3],
+      f10: [0x44, 0xC4],
+      f11: [0x57, 0xD7],
+      f12: [0x58, 0xD8],
+    };
+    const MODIFIER_SCANCODES = {
+      ctrl: [0x1D, 0x9D],
+      alt: [0x38, 0xB8],
+      shift: [0x2A, 0xAA],
+    };
+
+    window.v86Key = function (name) {
+      const codes = KEY_SCANCODES[name];
+      if (codes && emulator) {
+        emulator.keyboard_send_scancodes(codes);
+      }
+    };
+
+    window.v86TypeText = function (text) {
+      if (emulator && typeof text === "string" && text.length > 0) {
+        emulator.keyboard_send_text(text);
+      }
+    };
+
+    window.v86Modifier = function (name, down) {
+      const codes = MODIFIER_SCANCODES[name];
+      if (codes && emulator) {
+        emulator.keyboard_send_scancodes([down ? codes[0] : codes[1]]);
+      }
+    };
+
+    window.v86ReleaseModifiers = function () {
+      if (!emulator) {
+        return;
+      }
+      emulator.keyboard_send_scancodes([
+        MODIFIER_SCANCODES.ctrl[1],
+        MODIFIER_SCANCODES.alt[1],
+        MODIFIER_SCANCODES.shift[1],
+      ]);
+    };
+
+    // ---- 启动 -----------------------------------------------------------
+    function readNumberParam(params, name, fallback) {
+      const raw = params.get(name);
+      if (raw === null || raw === "") {
+        return fallback;
+      }
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) {
+        console.warn(`[v86 host] 参数 ${name}=${raw} 非法，使用默认值 ${fallback}`);
+        return fallback;
+      }
+      return Math.floor(value);
+    }
+
+    try {
+      const params = new URLSearchParams(location.search);
+      sessionId = (params.get("session") || "").trim();
+      apiToken = (params.get("token") || "").trim();
+      autoSaveEnabled = params.get("autoSave") === "1";
+
+      if (!sessionId) {
+        throw new Error("运行时 URL 缺少 session 参数：无法确定会话。");
+      }
+      if (!apiToken) {
+        throw new Error("运行时 URL 缺少 token 参数：会话 API 会返回 403，已终止启动。");
+      }
+
+      apiBase = `/api/sessions/${encodeURIComponent(sessionId)}`;
+      window.__v86ApiBase = apiBase;
+      window.__v86SessionId = sessionId;
+
+      const bootOrderRaw = params.get("bootOrder");
+      const bootOrderValue = bootOrderRaw === "hd"
+        ? 0x312
+        : bootOrderRaw === "cd"
+          ? 0x123
+          : 0x321;
+      const ne2000 = params.get("ne2000") === "1";
+      const acpiEnabled = params.get("acpi") === "1";
+      const fdaSize = readNumberParam(params, "fdaSize", 0);
+      const fdbSize = readNumberParam(params, "fdbSize", 0);
+      const hdaSize = readNumberParam(params, "hdaSize", 16 * 1024 * 1024);
+      const hdbSize = readNumberParam(params, "hdbSize", 0);
+      const cdromSize = readNumberParam(params, "cdromSize", 0);
+      const memorySize = readNumberParam(params, "memorySize", 32 * 1024 * 1024);
+      const shouldRestore = params.get("restore") === "1";
+
+      setStatus("v86 启动中");
+      await probeSession();
+
+      // 正常模式 ArkWeb 默认启用 WebAssembly/JIT；「坚盾守护模式」会禁用两者，
+      // 此时任何应用级权限都无法恢复，明确提示而不是留下黑屏。
+      if (typeof WebAssembly === "undefined") {
+        throw new Error("当前系统已禁用 WebAssembly（可能开启了「坚盾守护模式」），v86 无法运行。");
+      }
+
+      const { V86 } = await import("./libv86.mjs");
+      if (typeof V86 !== "function") {
+        throw new Error("libv86.mjs 未导出 V86 构造器。");
+      }
+
+      const screenContainer = document.getElementById("screen_container");
+      if (!screenContainer) {
+        throw new Error("页面缺少 #screen_container，无法初始化 v86 屏幕。");
+      }
+
+      const options = {
+        wasm_path: "./v86.wasm",
+        memory_size: memorySize,
+        vga_memory_size: 8 * 1024 * 1024,
+        bios: { url: "./bios/seabios.bin" },
+        vga_bios: { url: "./bios/vgabios.bin" },
+        boot_order: bootOrderValue,
+        screen_container: screenContainer,
+        // ACPI 默认关闭；开启后由 v86 注册 PIIX4 ACPI 设备，可能影响 guest 稳定性。
+        acpi: acpiEnabled,
+        // 文本模式也走 canvas 位图，避免 DOM 文本层在窄容器里被裁掉/字体度量不一致。
+        screen: { use_graphical_text: true },
+        serial_console: { type: "none" },
+        disable_speaker: false,
+        autostart: false,
+      };
+
+      // 媒体端点同样需要 token；v86 直接用带 token 的 URL 做 Range 请求。
+      if (fdaSize > 0) {
+        options.fda = { url: apiUrl("/fda"), size: fdaSize };
+      }
+      if (fdbSize > 0) {
+        options.fdb = { url: apiUrl("/fdb"), size: fdbSize };
+      }
+      // 大硬盘必须走 async Range 缓冲；同步 URL 会把整块磁盘读进一个 ArrayBuffer。
+      options.hda = { url: apiUrl("/hda"), size: hdaSize, async: true };
+      if (hdbSize > 0) {
+        options.hdb = { url: apiUrl("/hdb"), size: hdbSize, async: true };
+      }
+      if (cdromSize > 0) {
+        options.cdrom = { url: apiUrl("/cdrom"), size: cdromSize, async: true };
+      }
+      if (ne2000) {
+        options.net_device = { type: "ne2k", id: 0 };
+        options.network_relay_url = "inbrowser";
+      }
+
+      emulator = new V86(options);
+      window.__v86 = emulator;
+      window.v86 = emulator;
+      window.sessionId = sessionId;
+
+      emulator.add_listener("serial0-output-byte", (byte) => {
+        serialChunk += String.fromCharCode(byte);
+      });
+
+      emulator.add_listener("screen-set-size", () => {
+        requestAnimationFrame(fitTextScreen);
+      });
+
+      emulator.add_listener("emulator-ready", () => {
+        runtimeReady = true;
+        setStatus("等待启动");
+        requestAnimationFrame(fitTextScreen);
+        setTimeout(fitTextScreen, 50);
+        installDiskHook(
+          getDeviceBuffer("v86.cpu.devices.fdc.drives.1.buffer"),
+          "/fdb/blocks",
+          "fdb",
+        );
+        installDiskHook(
+          getDeviceBuffer("v86.cpu.devices.ide.primary.master.buffer"),
+          "/hda/blocks",
+          "hda",
+        );
+        installDiskHook(
+          getDeviceBuffer("v86.cpu.devices.ide.secondary.master.buffer"),
+          "/hdb/blocks",
+          "hdb",
+        );
+        if (shouldRestore) {
+          window.restoreV86State().catch((error) => {
+            showError(error, "快照恢复失败");
+          });
+        }
+      });
+
+      emulator.add_listener("emulator-started", () => {
+        setStatus("运行中");
+        reportState("Running");
+        if (errorShownByRecovery) {
+          errorShownByRecovery = false;
+          hideError();
+        }
+      });
+
+      emulator.add_listener("emulator-stopped", () => {
+        setStatus("已停止");
+        reportState("Stopped");
+      });
+
+      startTimers();
+    } catch (error) {
+      showError(error);
+    }
+  </script>
+</body>
+</html>
