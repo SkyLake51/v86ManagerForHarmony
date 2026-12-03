@@ -109,6 +109,8 @@ desktop.ini
 
 # ===== Internal project documentation is kept outside the public source tree =====
 # README.md is intentionally part of the public project.
+/AGENTS.md
+/AGENT.md
 /docs/
 /screenshots/
 

@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { font } from '@kit.ArkUI';
+import { font, window } from '@kit.ArkUI';
 import { AppContext } from '../app/AppContext';
 import { Theme } from '../theme/Theme';
 import { PageKind, NAV_ITEMS, NavItem } from '../ui/Navigation';
@@ -24,8 +24,13 @@ struct Index {
   @State private windowHeight: number = 900;
   @State private consoleMounted: boolean = false;
   @State private consoleFullscreen: boolean = false;
+  @State private cutoutLeft: number = 0;
+  @State private cutoutRight: number = 0;
+  @State private cutoutTop: number = 0;
+  @State private cutoutBottom: number = 0;
 
   private syncTimer: number = -1;
+  private cutoutTimer: number = -1;
 
   aboutToAppear(): void {
     try {
@@ -44,12 +49,53 @@ struct Index {
         this.activeId = AppContext.activeId;
       }
     }, 800);
+    this.scheduleCutoutRefresh();
   }
 
   aboutToDisappear(): void {
     if (this.syncTimer >= 0) {
       clearInterval(this.syncTimer);
       this.syncTimer = -1;
+    }
+    if (this.cutoutTimer >= 0) {
+      clearTimeout(this.cutoutTimer);
+      this.cutoutTimer = -1;
+    }
+  }
+
+  private scheduleCutoutRefresh(): void {
+    if (this.cutoutTimer >= 0) {
+      clearTimeout(this.cutoutTimer);
+    }
+    this.cutoutTimer = setTimeout(() => {
+      this.cutoutTimer = -1;
+      this.refreshCutoutInsets();
+    }, 120);
+  }
+
+  private async refreshCutoutInsets(): Promise<void> {
+    try {
+      const context = getContext(this) as common.UIAbilityContext;
+      const win = await window.getLastWindow(context);
+      const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      if (!area.visible) {
+        this.cutoutLeft = 0;
+        this.cutoutRight = 0;
+        this.cutoutTop = 0;
+        this.cutoutBottom = 0;
+        return;
+      }
+      const px2vp = (value: number): number => this.getUIContext().px2vp(value);
+      const margin = 4;
+      this.cutoutLeft = area.leftRect.width > 0 ? Math.ceil(px2vp(area.leftRect.width)) + margin : 0;
+      this.cutoutRight = area.rightRect.width > 0 ? Math.ceil(px2vp(area.rightRect.width)) + margin : 0;
+      this.cutoutTop = area.topRect.height > 0 ? Math.ceil(px2vp(area.topRect.height)) + margin : 0;
+      this.cutoutBottom = area.bottomRect.height > 0 ? Math.ceil(px2vp(area.bottomRect.height)) + margin : 0;
+    } catch (error) {
+      this.cutoutLeft = 0;
+      this.cutoutRight = 0;
+      this.cutoutTop = 0;
+      this.cutoutBottom = 0;
     }
   }
 
@@ -176,8 +222,12 @@ private isShortPortrait(): boolean {
       .justifyContent(FlexAlign.End)
     }
     .width('100%')
-    .height(this.isCompact() ? 56 : 64)
-    .padding({ left: this.isCompact() ? 14 : 24, right: this.isCompact() ? 14 : 24 })
+    .height((this.isCompact() ? 56 : 64) + this.cutoutTop)
+    .padding({
+      left: (this.isCompact() ? 14 : 24) + this.cutoutLeft,
+      right: (this.isCompact() ? 14 : 24) + this.cutoutRight,
+      top: this.cutoutTop
+    })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -253,8 +303,8 @@ private isShortPortrait(): boolean {
     .width('100%')
     .layoutWeight(1)
     .padding({
-      left: this.consoleFullscreen ? 0 : (this.isCompact() ? 14 : 24),
-      right: this.consoleFullscreen ? 0 : (this.isCompact() ? 14 : 24)
+      left: (this.consoleFullscreen ? 0 : (this.isCompact() ? 14 : 24)) + this.cutoutLeft,
+      right: (this.consoleFullscreen ? 0 : (this.isCompact() ? 14 : 24)) + this.cutoutRight
     })
     .clip(true)
   }
@@ -319,7 +369,11 @@ private isShortPortrait(): boolean {
             this.bottomNav()
           }
           .width('100%')
-          .padding({ left: 10, right: 10, bottom: 8 })
+          .padding({
+            left: 10 + this.cutoutLeft,
+            right: 10 + this.cutoutRight,
+            bottom: 8 + this.cutoutBottom
+          })
         }
       }
     }
@@ -335,6 +389,7 @@ private isShortPortrait(): boolean {
       if (height > 0) {
         this.windowHeight = height;
       }
+      this.scheduleCutoutRefresh();
     })
   }
 }

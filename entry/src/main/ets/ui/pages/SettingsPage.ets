@@ -722,6 +722,7 @@ export struct SettingsPage {
         .width(this.compact ? 130 : 220)
         .height('100%')
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
 
         Column({ space: 6 }) {
           Text(this.licenseTitle)
@@ -740,6 +741,7 @@ export struct SettingsPage {
           }
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -791,6 +793,7 @@ export struct SettingsPage {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
 
       if (this.licenseVisible) {

@@ -636,6 +636,7 @@ export struct ConsolePage {
     .height(38)
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
     .margin({ top: 8 })
   }
 
@@ -883,6 +884,7 @@ export struct ConsolePage {
       }
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
       .margin({ top: 6 })
     }
     .padding({ left: 16, right: 16, top: 12, bottom: 12 })
@@ -1016,6 +1018,7 @@ export struct ConsolePage {
       .width('100%')
       .height('100%')
       .scrollBar(this.fullscreen ? BarState.Off : BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
       .backgroundColor(this.fullscreen ? Theme.terminalBg : Color.Transparent)
 

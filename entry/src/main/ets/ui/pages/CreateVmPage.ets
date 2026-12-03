@@ -691,6 +691,7 @@ export struct CreateVmPage {
       }
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
 
       Text(this.statusText)
         .fontSize(10.5)
@@ -867,6 +868,7 @@ export struct CreateVmPage {
     .width('100%')
     .height('100%')
     .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring)
     .align(Alignment.Top)
   }
 }

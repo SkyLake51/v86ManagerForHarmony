@@ -856,6 +856,7 @@ export struct VirtualMachinesPage {
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
       }
 
       Text(this.selected() === null ? '未选择虚拟机'
@@ -1277,6 +1278,7 @@ export struct VirtualMachinesPage {
       }
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .width(this.compact ? '94%' : 460)
     .height(this.compact ? (this.sizeClass >= 1 ? '92%' : '80%') : '92%')
@@ -1389,6 +1391,7 @@ export struct VirtualMachinesPage {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
 
       if (this.showConfig) {

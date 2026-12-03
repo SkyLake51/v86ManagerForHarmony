@@ -578,6 +578,7 @@ export struct DashboardPage {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .padding({ left: 20, right: 20, top: 16, bottom: 14 })
     .borderRadius(28)
@@ -807,6 +808,7 @@ export struct DashboardPage {
     .width('100%')
     .height('100%')
     .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring)
     .align(Alignment.Top)
   }
 }

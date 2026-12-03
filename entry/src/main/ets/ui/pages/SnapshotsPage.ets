@@ -525,6 +525,7 @@ export struct SnapshotsPage {
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
         .margin({ top: 8 })
       }
 
@@ -952,6 +953,7 @@ export struct SnapshotsPage {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
 
       if (this.compareVisible) {
